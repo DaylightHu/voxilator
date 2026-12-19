@@ -1,0 +1,330 @@
+package io.github.daylighth.ishdu.circuit;
+
+import java.io.IOException;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import net.minecraft.SharedConstants;
+import net.minecraft.block.BlockEntityProvider;
+import net.minecraft.block.BlockState;
+import net.minecraft.block.entity.BlockEntity;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.IntTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.NbtHelper;
+import net.minecraft.structure.Structure;
+import net.minecraft.util.Identifier;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
+import net.minecraft.world.BlockView;
+
+/** One VXC v1 volume. Local coordinates are relative to its minimum corner. */
+public final class Circuit {
+    // Placement expands the dense array into vanilla structure records on the server thread.
+    private static final int MAX_VOLUME = 128 * 1024;
+    private static final int DATA_VERSION = SharedConstants.getGameVersion().getWorldVersion();
+
+    private final BlockPos size;
+    private final BlockPos anchor;
+    private final ListTag palette;
+    private final int[] blocks;
+    private final Map<Integer, CompoundTag> entities;
+    private final Source source;
+
+    static final class Source {
+        final BlockPos anchor;
+        final Identifier dimension;
+
+        Source(BlockPos anchor, Identifier dimension) {
+            this.anchor = anchor.toImmutable();
+            this.dimension = dimension;
+        }
+    }
+
+    private Circuit(BlockPos size, BlockPos anchor, ListTag palette, int[] blocks,
+                    Map<Integer, CompoundTag> entities, Source source) {
+        this.size = size;
+        this.anchor = anchor;
+        this.palette = palette;
+        this.blocks = blocks;
+        this.entities = entities;
+        this.source = source;
+    }
+
+    Source source() {
+        return source;
+    }
+
+    Circuit withSource(Source source) {
+        return new Circuit(size, anchor, palette, blocks, entities, source);
+    }
+
+    public BlockPos size() {
+        return size;
+    }
+
+    public BlockPos anchor() {
+        return anchor;
+    }
+
+    int index(int x, int y, int z) {
+        return (y * size.getZ() + z) * size.getX() + x;
+    }
+
+    BlockState[] blockStates() {
+        return blockStates(palette);
+    }
+
+    private static BlockState[] blockStates(ListTag palette) {
+        BlockState[] states = new BlockState[palette.size()];
+        for (int i = 0; i < states.length; i++) {
+            states[i] = NbtHelper.toBlockState(palette.getCompound(i));
+        }
+        return states;
+    }
+
+    BlockState state(int index, BlockState[] states) {
+        return states[blocks[index]];
+    }
+
+    CompoundTag blockEntity(int index) {
+        CompoundTag entity = entities.get(index);
+        return entity == null ? null : entity.copy();
+    }
+
+    static int volume(BlockPos size) throws IOException {
+        int x = size.getX(), y = size.getY(), z = size.getZ();
+        if (x <= 0 || y <= 0 || z <= 0 || y > 256 || (long) x * z > MAX_VOLUME / y) {
+            throw new IOException("Invalid dimensions or selection exceeds " + MAX_VOLUME + " cells");
+        }
+        return x * y * z;
+    }
+
+    // X changes fastest, then Z, then Y. Air occupies a cell like any other state.
+    private static BlockPos local(BlockPos size, int index) {
+        int row = index / size.getX();
+        return new BlockPos(index % size.getX(), row / size.getZ(), row % size.getZ());
+    }
+
+    /** Expand a snapshot along one axis using the same palette and local block entity data. */
+    Circuit repeat(Direction.Axis axis, int count) throws IOException {
+        if (count < 1 || count > MAX_VOLUME / blocks.length) {
+            throw new IOException("Stack exceeds " + MAX_VOLUME + " cells");
+        }
+        BlockPos repeatedSize = new BlockPos(
+                size.getX() * (axis == Direction.Axis.X ? count : 1),
+                size.getY() * (axis == Direction.Axis.Y ? count : 1),
+                size.getZ() * (axis == Direction.Axis.Z ? count : 1));
+        if (repeatedSize.getY() > 256) {
+            throw new IOException("Stack exceeds world height");
+        }
+        int[] repeatedBlocks = new int[volume(repeatedSize)];
+        Map<Integer, CompoundTag> repeatedEntities = new LinkedHashMap<>();
+        for (int i = 0; i < repeatedBlocks.length; i++) {
+            BlockPos pos = local(repeatedSize, i);
+            int row = (pos.getY() % size.getY()) * size.getZ() + pos.getZ() % size.getZ();
+            int source = row * size.getX() + pos.getX() % size.getX();
+            repeatedBlocks[i] = blocks[source];
+            CompoundTag data = entities.get(source);
+            if (data != null) {
+                repeatedEntities.put(i, data);
+            }
+        }
+        return new Circuit(repeatedSize, BlockPos.ORIGIN, palette, repeatedBlocks, repeatedEntities, null);
+    }
+
+    public static Circuit capture(BlockView world, BlockPos origin, BlockPos size,
+                                  BlockPos anchor) throws IOException {
+        int[] blocks = new int[volume(size)];
+        Map<BlockState, Integer> indices = new HashMap<>();
+        ListTag palette = new ListTag();
+        Map<Integer, CompoundTag> entities = new LinkedHashMap<>();
+        for (int i = 0; i < blocks.length; i++) {
+            BlockPos pos = origin.add(local(size, i));
+            BlockState state = world.getBlockState(pos);
+            blocks[i] = indices.computeIfAbsent(state, value -> {
+                palette.add(NbtHelper.fromBlockState(value));
+                return palette.size() - 1;
+            });
+            if (state.getBlock() instanceof BlockEntityProvider) {
+                BlockEntity entity = world.getBlockEntity(pos);
+                if (entity == null) {
+                    throw new IOException("Missing block entity at " + pos);
+                }
+                CompoundTag tag = entity.toTag(new CompoundTag());
+                tag.remove("x");
+                tag.remove("y");
+                tag.remove("z");
+                entities.put(i, tag);
+            }
+        }
+        return new Circuit(size, anchor.subtract(origin), palette, blocks, entities, null);
+    }
+
+    private static int[] xyz(BlockPos pos) {
+        return new int[] {pos.getX(), pos.getY(), pos.getZ()};
+    }
+
+    CompoundTag encode() {
+        CompoundTag root = new CompoundTag();
+        root.putInt("FormatVersion", 1);
+        root.putInt("DataVersion", DATA_VERSION);
+        root.putIntArray("Size", xyz(size));
+        root.putIntArray("Anchor", xyz(anchor));
+        if (source != null) {
+            CompoundTag location = new CompoundTag();
+            location.putIntArray("Anchor", xyz(source.anchor));
+            location.putString("Dimension", source.dimension.toString());
+            root.put("Source", location);
+        }
+        root.put("Palette", palette);
+        root.putIntArray("Blocks", blocks);
+        ListTag records = new ListTag();
+        entities.forEach((index, data) -> {
+            CompoundTag record = new CompoundTag();
+            record.putInt("Index", index);
+            record.put("Data", data);
+            records.add(record);
+        });
+        root.put("BlockEntities", records);
+        return root;
+    }
+
+    private static BlockPos vector(CompoundTag tag, String name) throws IOException {
+        int[] values = tag.getIntArray(name);
+        if (values.length != 3) {
+            throw new IOException("Expected three integers in " + name);
+        }
+        return new BlockPos(values[0], values[1], values[2]);
+    }
+
+    private static ListTag records(CompoundTag root, String name) throws IOException {
+        if (!(root.get(name) instanceof ListTag)) {
+            throw new IOException("Missing list: " + name);
+        }
+        ListTag list = (ListTag) root.get(name);
+        if (!list.isEmpty() && !(list.get(0) instanceof CompoundTag)) {
+            throw new IOException("Invalid list: " + name);
+        }
+        return list;
+    }
+
+    public static Circuit decode(CompoundTag root) throws IOException {
+        if (!root.contains("FormatVersion", 3) || root.getInt("FormatVersion") != 1
+                || !root.contains("DataVersion", 3) || root.getInt("DataVersion") != DATA_VERSION) {
+            throw new IOException("Expected VXC v1, Minecraft data version " + DATA_VERSION);
+        }
+        BlockPos size = vector(root, "Size");
+        BlockPos anchor = vector(root, "Anchor");
+        int[] blocks = root.getIntArray("Blocks");
+        ListTag palette = records(root, "Palette");
+        if (blocks.length != volume(size) || palette.isEmpty() || palette.size() > blocks.length) {
+            throw new IOException("Invalid Blocks or Palette length");
+        }
+        BlockState[] states = blockStates(palette);
+        for (int i = 0; i < states.length; i++) {
+            CompoundTag entry = palette.getCompound(i);
+            // Vanilla silently substitutes defaults for unknown blocks and properties.
+            if (!NbtHelper.fromBlockState(states[i]).equals(entry)) {
+                throw new IOException("Unknown or incomplete block state at Palette[" + i + "]: " + entry);
+            }
+        }
+        Map<Integer, CompoundTag> entities = new LinkedHashMap<>();
+        ListTag records = records(root, "BlockEntities");
+        for (int i = 0; i < records.size(); i++) {
+            CompoundTag record = records.getCompound(i);
+            int index = record.getInt("Index");
+            CompoundTag data = record.getCompound("Data");
+            if (!record.contains("Index", 3) || index < 0 || index >= blocks.length
+                    || data.isEmpty() || entities.put(index, data) != null) {
+                throw new IOException("Invalid block entity at record " + i);
+            }
+        }
+        for (int i = 0; i < blocks.length; i++) {
+            if (blocks[i] < 0 || blocks[i] >= states.length) {
+                throw new IOException("Invalid palette index at cell " + i);
+            }
+            BlockState state = states[blocks[i]];
+            CompoundTag data = entities.get(i);
+            if ((state.getBlock() instanceof BlockEntityProvider) != (data != null)) {
+                throw new IOException("Block entity mismatch at cell " + i);
+            }
+            if (data != null) {
+                BlockEntity entity = BlockEntity.createFromTag(state, data.copy());
+                if (entity == null || !entity.getType().supports(state.getBlock())) {
+                    throw new IOException("Invalid block entity type at cell " + i);
+                }
+            }
+        }
+        Source source = null;
+        if (root.contains("Source")) {
+            if (!root.contains("Source", 10)) throw new IOException("Invalid VXC source location");
+            CompoundTag location = root.getCompound("Source");
+            Identifier dimension = Identifier.tryParse(location.getString("Dimension"));
+            if (dimension == null || !location.contains("Dimension", 8)
+                    || location.getString("Dimension").isEmpty()) {
+                throw new IOException("Invalid VXC source dimension");
+            }
+            source = new Source(vector(location, "Anchor"), dimension);
+        }
+        return new Circuit(size, anchor, palette, blocks, entities, source);
+    }
+
+    private static ListTag coordinates(BlockPos pos) {
+        ListTag list = new ListTag();
+        for (int value : xyz(pos)) {
+            list.add(IntTag.of(value));
+        }
+        return list;
+    }
+
+    private boolean[] airStates() {
+        boolean[] air = new boolean[palette.size()];
+        for (int i = 0; i < air.length; i++) {
+            air[i] = NbtHelper.toBlockState(palette.getCompound(i)).isAir();
+        }
+        return air;
+    }
+
+    boolean isAllAir() {
+        boolean[] air = airStates();
+        for (int block : blocks) {
+            if (!air[block]) return false;
+        }
+        return true;
+    }
+
+    BlockPos firstOccupied(BlockView world, BlockPos origin, boolean skipAir) {
+        boolean[] air = skipAir ? airStates() : null;
+        for (int i = 0; i < blocks.length; i++) {
+            if (skipAir && air[blocks[i]]) continue;
+            BlockPos pos = origin.add(local(size, i));
+            if (!world.getBlockState(pos).isAir()) return pos;
+        }
+        return null;
+    }
+
+    // Let vanilla order supports, redstone and block entities and apply neighbor updates.
+    public Structure toStructure(boolean skipAir) {
+        boolean[] air = skipAir ? airStates() : null;
+        CompoundTag template = new CompoundTag();
+        template.put("size", coordinates(size));
+        template.put("palette", palette);
+        template.put("entities", new ListTag());
+        ListTag cells = new ListTag();
+        for (int i = 0; i < blocks.length; i++) {
+            if (skipAir && air[blocks[i]]) continue;
+            CompoundTag cell = new CompoundTag();
+            cell.put("pos", coordinates(local(size, i)));
+            cell.putInt("state", blocks[i]);
+            if (entities.containsKey(i)) {
+                cell.put("nbt", entities.get(i).copy());
+            }
+            cells.add(cell);
+        }
+        template.put("blocks", cells);
+        Structure structure = new Structure();
+        structure.fromTag(template);
+        return structure;
+    }
+}
